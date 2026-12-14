@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace AppDataRebuilder
@@ -13,13 +14,37 @@ namespace AppDataRebuilder
         private const string DataSnapshotName = "Data.txt";
         private const string TempProductFolderName = "Senoa";
         private const string TempWorkFolderName = "DataReBuilder";
-        private const double MlCandidateThreshold = DirectoryMlpModel.CandidateThreshold;
-        private const int MlCandidateLimit = 60;
 
         // 挡位为 1-6，对应 WinRAR 的 6 个压缩级别。
         private static readonly string[] CompassLevelTexts = OperationRecord.CompressionLevels;
 
         private static readonly char[] DirectorySeparators = { '\\', '/' };
+
+        private const int GwlStyle = -16;
+        private const int EsRight = 0x0002;
+        private const uint GwChild = 5;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(
+            IntPtr hWndParent,
+            IntPtr hWndChildAfter,
+            string? lpszClass,
+            string? lpszWindow);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int index);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int index, int value);
+
+        [DllImport("user32.dll")]
+        private static extern bool InvalidateRect(IntPtr hWnd, IntPtr rect, bool erase);
+
+        [DllImport("user32.dll")]
+        private static extern bool UpdateWindow(IntPtr hWnd);
 
         private readonly System.Windows.Forms.Timer _startupReadyTimer = new() { Interval = 5000 };
         private readonly System.Windows.Forms.Timer _transientStatusTimer = new() { Interval = 3500 };
@@ -36,14 +61,12 @@ namespace AppDataRebuilder
         private string? _dataStoreError;
         private bool _dataFileMissing;
         private string? _selectedRestoreSourceDirectory;
-        private CancellationTokenSource? _autoFindCancellation;
         private Task<DirectoryMlpModel?>? _mlModelTask;
         private CancellationTokenSource? _mlModelCancellation;
         private string? _mlModelError;
         private DirectorySource _directorySource = DirectorySource.History;
         private StatusMode _statusMode = StatusMode.Idle;
         private bool _toolCheckCompleted;
-        private bool _autoFindRunning;
         private bool _suppressComboEvents;
         private bool _suppressSourceTextChanged;
         private bool _statusBarHover;
@@ -80,6 +103,9 @@ namespace AppDataRebuilder
         /// <summary>程序集内是否打包了 UnRAR.exe。</summary>
         public static bool UnRarEmbeddedAvailable { get; private set; }
 
+        /// <summary>目录识别模型最近一次失败原因，供查找窗口提示。</summary>
+        internal string? MlModelError => _mlModelError;
+
         /// <summary>RAR 压缩保存需要 WinRAR。</summary>
         public static bool CanSaveCompressed => WinRarPath is not null;
 
@@ -100,6 +126,9 @@ namespace AppDataRebuilder
         public MainWindow()
         {
             InitializeComponent();
+            SDAutoFindComboBox.DrawMode = DrawMode.OwnerDrawFixed;
+            SDAutoFindComboBox.DrawItem += SDAutoFindComboBox_DrawItem;
+            SDAutoFindComboBox.HandleCreated += (_, _) => ApplyRightAlignedSourceComboText();
             CompressOF.CheckedChanged += ArchiveOption_CheckedChanged;
             UpdateArchiveOptionState();
             _startupReadyTimer.Tick += StartupReadyTimer_Tick;
@@ -130,6 +159,7 @@ namespace AppDataRebuilder
 
             InitializeSourceSelector();
             StartDirectoryModelTraining();
+            ApplyRightAlignedSourceComboText();
 
             // 工具检测完成前先禁用保存，避免误触发。
             StartSaveBT.Enabled = false;
@@ -299,6 +329,51 @@ namespace AppDataRebuilder
             ShowDirectorySource(DirectorySource.History);
         }
 
+        private void SDAutoFindComboBox_DrawItem(object? sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0)
+                return;
+
+            e.DrawBackground();
+            var text = SDAutoFindComboBox.Items[e.Index]?.ToString() ?? string.Empty;
+            var flags = TextFormatFlags.Right
+                | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.SingleLine
+                | TextFormatFlags.NoPrefix;
+
+            TextRenderer.DrawText(
+                e.Graphics,
+                text,
+                e.Font ?? SDAutoFindComboBox.Font,
+                e.Bounds,
+                e.ForeColor,
+                flags);
+
+            if ((e.State & DrawItemState.Focus) != 0)
+                e.DrawFocusRectangle();
+        }
+
+        private void ApplyRightAlignedSourceComboText()
+        {
+            if (IsDisposed)
+                return;
+
+            var comboHandle = SDAutoFindComboBox.Handle;
+            var editHandle = FindWindowEx(comboHandle, IntPtr.Zero, "Edit", null);
+            if (editHandle == IntPtr.Zero)
+                editHandle = GetWindow(comboHandle, GwChild);
+
+            if (editHandle == IntPtr.Zero)
+                return;
+
+            var style = GetWindowLong(editHandle, GwlStyle);
+            if ((style & EsRight) == 0)
+                SetWindowLong(editHandle, GwlStyle, style | EsRight);
+
+            InvalidateRect(editHandle, IntPtr.Zero, true);
+            UpdateWindow(editHandle);
+        }
+
         private void StartDirectoryModelTraining()
         {
             if (_mlModelTask is not null)
@@ -324,7 +399,7 @@ namespace AppDataRebuilder
             });
         }
 
-        private async Task<DirectoryMlpModel?> GetDirectoryMlpModelAsync()
+        internal async Task<DirectoryMlpModel?> GetDirectoryMlpModelAsync()
         {
             StartDirectoryModelTraining();
 
@@ -987,6 +1062,46 @@ namespace AppDataRebuilder
             }
         }
 
+        internal void AddMatchedDirectories(IEnumerable<string> directories)
+        {
+            var added = 0;
+            foreach (var directory in directories)
+            {
+                if (string.IsNullOrWhiteSpace(directory))
+                    continue;
+
+                if (_matchedDirectories.Contains(directory, StringComparer.OrdinalIgnoreCase))
+                    continue;
+
+                _matchedDirectories.Add(directory);
+                added++;
+            }
+
+            if (added == 0)
+            {
+                ShowTemporaryStatus("这些目录已经在匹配列表中", false, 4000);
+                return;
+            }
+
+            EnsureMatchedSourceItem();
+
+            _suppressComboEvents = true;
+            try
+            {
+                ComboBoxSelect.SelectedItem = MatchedSourceText;
+            }
+            finally
+            {
+                _suppressComboEvents = false;
+            }
+
+            ShowDirectorySource(DirectorySource.Matched);
+            foreach (var directory in directories)
+                RememberDirectory(directory);
+
+            ShowTemporaryStatus($"已添加 {added} 个目录", false, 4000);
+        }
+
         private void ShowDirectorySource(DirectorySource source)
         {
             _directorySource = source;
@@ -1112,132 +1227,29 @@ namespace AppDataRebuilder
             ShowTemporaryStatus("历史目录中没有匹配项", true, 5000);
         }
 
-        private async void SDAutoFind_Click(object? sender, EventArgs e)
+        private void SDAutoFind_Click(object? sender, EventArgs e)
         {
-            if (_autoFindRunning || _closing)
+            if (_closing)
                 return;
 
             string[] entries;
-            BeginBackgroundTask("正在读取 radarlist…");
             try
             {
                 entries = ReadRadarListEntries();
-                ReportBackgroundProgress(100);
             }
             catch (FileNotFoundException)
             {
-                EndBackgroundTask();
                 ShowTemporaryStatus("找不到 radarlist 文件", true, 5000);
                 return;
             }
             catch (Exception ex)
             {
-                EndBackgroundTask();
                 ShowTemporaryStatus("读取 radarlist 失败：" + ex.Message, true, 6000);
                 return;
             }
 
-            _autoFindRunning = true;
-            SDAutoFind.Enabled = false;
-            _autoFindCancellation = new CancellationTokenSource();
-            var cancellationToken = _autoFindCancellation.Token;
-
-            string? resultMessage = null;
-            var isWarning = false;
-
-            _backgroundTaskMessage = "正在准备目录识别模型…";
-            MainProgressBar.Style = ProgressBarStyle.Marquee;
-            ShowBusyStatus();
-            try
-            {
-                var model = await GetDirectoryMlpModelAsync();
-                if (_closing)
-                    return;
-
-                if (entries.Length == 0 && model is null)
-                {
-                    resultMessage = string.IsNullOrWhiteSpace(_mlModelError)
-                        ? "radarlist 为空，目录识别模型也不可用"
-                        : "radarlist 为空，目录识别模型训练失败";
-                    isWarning = true;
-                    return;
-                }
-
-                _backgroundTaskMessage = "正在自动寻找匹配的目录…";
-                var roots = GetRadarSearchRoots();
-                var candidates = await Task.Run(
-                    () => FindDirectoryCandidates(roots, entries, model, cancellationToken),
-                    cancellationToken);
-
-                if (_closing)
-                    return;
-
-                var exactMatches = candidates
-                    .Where(candidate => candidate.MatchedByRadar)
-                    .ToList();
-                var mlCandidates = candidates
-                    .Where(candidate => !candidate.MatchedByRadar)
-                    .ToList();
-
-                IReadOnlyList<MlDirectoryCandidate> selectedMl = Array.Empty<MlDirectoryCandidate>();
-                if (mlCandidates.Count > 0)
-                {
-                    selectedMl = MlCandidateWindow.Show(this, mlCandidates)
-                        ?? Array.Empty<MlDirectoryCandidate>();
-                }
-
-                var finalMatches = exactMatches
-                    .Concat(selectedMl)
-                    .GroupBy(candidate => candidate.DirectoryPath, StringComparer.OrdinalIgnoreCase)
-                    .Select(group => group.First().DirectoryPath)
-                    .ToList();
-
-                _matchedDirectories.Clear();
-                _matchedDirectories.AddRange(finalMatches);
-                EnsureMatchedSourceItem();
-
-                _suppressComboEvents = true;
-                try
-                {
-                    ComboBoxSelect.SelectedItem = MatchedSourceText;
-                }
-                finally
-                {
-                    _suppressComboEvents = false;
-                }
-
-                ShowDirectorySource(DirectorySource.Matched);
-
-                resultMessage = finalMatches.Count == 0
-                    ? "没有找到匹配的目录"
-                    : selectedMl.Count > 0
-                        ? $"找到 {finalMatches.Count} 个匹配目录，已确认 {selectedMl.Count} 个模型候选"
-                        : $"找到 {finalMatches.Count} 个匹配目录";
-            }
-            catch (OperationCanceledException)
-            {
-                // 窗口关闭或任务被取消，无需提示。
-            }
-            catch (Exception ex)
-            {
-                resultMessage = "自动寻找失败：" + ex.Message;
-                isWarning = true;
-            }
-            finally
-            {
-                _autoFindCancellation?.Dispose();
-                _autoFindCancellation = null;
-                _autoFindRunning = false;
-
-                if (!_closing && !IsDisposed)
-                {
-                    SDAutoFind.Enabled = true;
-                    EndBackgroundTask();
-                }
-            }
-
-            if (!_closing && !IsDisposed && resultMessage is not null)
-                ShowTemporaryStatus(resultMessage, isWarning, 5000);
+            var window = new DirectoryMatchWindow(this, GetRadarSearchRoots(), entries);
+            window.Show(this);
         }
 
         private static string? ResolveRadarListPath()
@@ -1274,7 +1286,7 @@ namespace AppDataRebuilder
             return ResolveRadarListPath() ?? "未找到";
         }
 
-        private static string[] ReadRadarListEntries()
+        internal static string[] ReadRadarListEntries()
         {
             var entries = new List<string>();
 
@@ -1303,7 +1315,7 @@ namespace AppDataRebuilder
             return entries.ToArray();
         }
 
-        private static string[] GetRadarSearchRoots()
+        internal static string[] GetRadarSearchRoots()
         {
             var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (string.IsNullOrWhiteSpace(userProfile))
@@ -1321,108 +1333,7 @@ namespace AppDataRebuilder
             };
         }
 
-        private static List<MlDirectoryCandidate> FindDirectoryCandidates(
-            IReadOnlyList<string> rootDirectories,
-            IReadOnlyList<string> entries,
-            DirectoryMlpModel? model,
-            CancellationToken cancellationToken)
-        {
-            var candidates = new List<MlDirectoryCandidate>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var root in rootDirectories)
-            {
-                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
-                    continue;
-
-                var pending = new Stack<string>();
-                pending.Push(root);
-
-                while (pending.Count > 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var current = pending.Pop();
-
-                    try
-                    {
-                        foreach (var directory in Directory.EnumerateDirectories(current))
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-
-                            var folderName = Path.GetFileName(directory);
-                            var exactMatch = IsRadarMatch(directory, folderName, entries);
-
-                            if (exactMatch && seen.Add(directory))
-                            {
-                                candidates.Add(new MlDirectoryCandidate(
-                                    directory,
-                                    1.0,
-                                    1.0,
-                                    1.0,
-                                    matchedByRadar: true));
-                            }
-                            else if (!exactMatch
-                                && model is not null
-                                && model.PredictName(folderName) >= 0.30)
-                            {
-                                var prediction = model.PredictDirectory(directory, folderName);
-                                if (prediction.Score >= MlCandidateThreshold && seen.Add(directory))
-                                {
-                                    candidates.Add(new MlDirectoryCandidate(
-                                        directory,
-                                        prediction.TextScore,
-                                        prediction.MetadataScore,
-                                        prediction.Score,
-                                        matchedByRadar: false));
-                                }
-                            }
-
-                            FileAttributes attributes;
-                            try
-                            {
-                                attributes = File.GetAttributes(directory);
-                            }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                continue;
-                            }
-
-                            // 不进入符号链接/联接点，避免目录循环。
-                            if ((attributes & FileAttributes.ReparsePoint) == 0)
-                                pending.Push(directory);
-                        }
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // 当前目录无访问权限，跳过并继续搜索。
-                    }
-                    catch (IOException)
-                    {
-                        // 目录在枚举过程中消失或不可读，跳过。
-                    }
-                    catch (System.Security.SecurityException)
-                    {
-                        // 安全策略拒绝访问，跳过。
-                    }
-                }
-            }
-
-            var exact = candidates
-                .Where(candidate => candidate.MatchedByRadar)
-                .OrderBy(candidate => candidate.DirectoryPath, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var modelMatches = candidates
-                .Where(candidate => !candidate.MatchedByRadar)
-                .OrderByDescending(candidate => candidate.Score)
-                .ThenBy(candidate => candidate.DirectoryPath, StringComparer.OrdinalIgnoreCase)
-                .Take(MlCandidateLimit);
-
-            exact.AddRange(modelMatches);
-            return exact;
-        }
-
-        private static bool IsRadarMatch(string fullPath, string folderName, IReadOnlyList<string> entries)
+        internal static bool IsRadarMatch(string fullPath, string folderName, IReadOnlyList<string> entries)
         {
             foreach (var entry in entries)
             {
@@ -2001,6 +1912,11 @@ namespace AppDataRebuilder
             return result;
         }
 
+        private void MainStatusBar_ItemClicked(object? sender, ToolStripItemClickedEventArgs e)
+        {
+            // 保留 Designer 可能绑定的事件处理方法，状态标签点击由各自的事件处理。
+        }
+
         private void toolStripStatusLabel1_Click(object? sender, EventArgs e)
         {
             var details = new List<string>
@@ -2043,15 +1959,6 @@ namespace AppDataRebuilder
             _closing = true;
             _startupReadyTimer.Stop();
             _transientStatusTimer.Stop();
-
-            try
-            {
-                _autoFindCancellation?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // 后台任务已经结束。
-            }
 
             try
             {
