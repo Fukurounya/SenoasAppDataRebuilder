@@ -13,6 +13,9 @@
     <None Update="UnRAR.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="UnRAR.exe" LogicalName="AppDataRebuilder.UnRAR.exe" />
 
+    <!-- 目录识别模型的游戏/应用名称正样本，训练时读取，不在运行时访问外部 JSON。 -->
+    <EmbeddedResource Include="steam_game_names.txt" LogicalName="AppDataRebuilder.steam_game_names.txt" />
+
     <!-- radarlist 直接编译进程序集，运行时不再依赖外部副本。 -->
     <None Remove="radarlist" />
     <EmbeddedResource Include="radarlist" LogicalName="AppDataRebuilder.radarlist" />
